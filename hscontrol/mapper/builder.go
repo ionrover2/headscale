@@ -1,9 +1,10 @@
 package mapper
 
 import (
+	"cmp"
 	"errors"
 	"net/netip"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol/policy"
@@ -23,6 +24,43 @@ type MapResponseBuilder struct {
 	errs   []error
 
 	debugType debugType
+
+	// Cached lookups shared across builder steps for a single response.
+	cachedNode         types.NodeView
+	cachedNodeOK       bool
+	cachedNodeResolved bool
+
+	cachedFilter         []tailcfg.FilterRule
+	cachedFilterErr      error
+	cachedFilterResolved bool
+}
+
+// node lazily resolves and caches the builder's node view. The node is
+// looked up from the NodeStore at most once per builder instance.
+func (b *MapResponseBuilder) node() (types.NodeView, bool) {
+	if !b.cachedNodeResolved {
+		b.cachedNode, b.cachedNodeOK = b.mapper.state.GetNodeByID(b.nodeID)
+		b.cachedNodeResolved = true
+	}
+	return b.cachedNode, b.cachedNodeOK
+}
+
+// filterForNode lazily resolves and caches the per-node filter for the
+// builder's node. Subsequent callers reuse the cached result, including any
+// error, to avoid re-evaluating policy rules multiple times per response.
+func (b *MapResponseBuilder) filterForNode() ([]tailcfg.FilterRule, error) {
+	if b.cachedFilterResolved {
+		return b.cachedFilter, b.cachedFilterErr
+	}
+	nv, ok := b.node()
+	if !ok {
+		b.cachedFilterErr = errors.New("node not found")
+		b.cachedFilterResolved = true
+		return nil, b.cachedFilterErr
+	}
+	b.cachedFilter, b.cachedFilterErr = b.mapper.state.FilterForNode(nv)
+	b.cachedFilterResolved = true
+	return b.cachedFilter, b.cachedFilterErr
 }
 
 type debugType string
@@ -70,7 +108,7 @@ func (b *MapResponseBuilder) WithCapabilityVersion(capVer tailcfg.CapabilityVers
 
 // WithSelfNode adds the requesting node to the response.
 func (b *MapResponseBuilder) WithSelfNode() *MapResponseBuilder {
-	nv, ok := b.mapper.state.GetNodeByID(b.nodeID)
+	nv, ok := b.node()
 	if !ok {
 		b.addError(errors.New("node not found"))
 		return b
@@ -130,7 +168,7 @@ func (b *MapResponseBuilder) WithDebugConfig() *MapResponseBuilder {
 
 // WithSSHPolicy adds SSH policy configuration for the requesting node.
 func (b *MapResponseBuilder) WithSSHPolicy() *MapResponseBuilder {
-	node, ok := b.mapper.state.GetNodeByID(b.nodeID)
+	node, ok := b.node()
 	if !ok {
 		b.addError(errors.New("node not found"))
 		return b
@@ -149,7 +187,7 @@ func (b *MapResponseBuilder) WithSSHPolicy() *MapResponseBuilder {
 
 // WithDNSConfig adds DNS configuration for the requesting node.
 func (b *MapResponseBuilder) WithDNSConfig() *MapResponseBuilder {
-	node, ok := b.mapper.state.GetNodeByID(b.nodeID)
+	node, ok := b.node()
 	if !ok {
 		b.addError(errors.New("node not found"))
 		return b
@@ -162,7 +200,7 @@ func (b *MapResponseBuilder) WithDNSConfig() *MapResponseBuilder {
 
 // WithUserProfiles adds user profiles for the requesting node and given peers.
 func (b *MapResponseBuilder) WithUserProfiles(peers views.Slice[types.NodeView]) *MapResponseBuilder {
-	node, ok := b.mapper.state.GetNodeByID(b.nodeID)
+	node, ok := b.node()
 	if !ok {
 		b.addError(errors.New("node not found"))
 		return b
@@ -175,13 +213,13 @@ func (b *MapResponseBuilder) WithUserProfiles(peers views.Slice[types.NodeView])
 
 // WithPacketFilters adds packet filter rules based on policy.
 func (b *MapResponseBuilder) WithPacketFilters() *MapResponseBuilder {
-	node, ok := b.mapper.state.GetNodeByID(b.nodeID)
+	node, ok := b.node()
 	if !ok {
 		b.addError(errors.New("node not found"))
 		return b
 	}
 
-	filter, err := b.mapper.state.FilterForNode(node)
+	filter, err := b.filterForNode()
 	if err != nil {
 		b.addError(err)
 		return b
@@ -226,13 +264,13 @@ func (b *MapResponseBuilder) WithPeerChanges(peers views.Slice[types.NodeView]) 
 
 // buildTailPeers converts views.Slice[types.NodeView] to []tailcfg.Node with policy filtering and sorting.
 func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) ([]*tailcfg.Node, error) {
-	node, ok := b.mapper.state.GetNodeByID(b.nodeID)
+	node, ok := b.node()
 	if !ok {
 		return nil, errors.New("node not found")
 	}
 
 	// Use per-node filter to handle autogroup:self
-	filter, err := b.mapper.state.FilterForNode(node)
+	filter, err := b.filterForNode()
 	if err != nil {
 		return nil, err
 	}
@@ -259,8 +297,8 @@ func (b *MapResponseBuilder) buildTailPeers(peers views.Slice[types.NodeView]) (
 	}
 
 	// Peers is always returned sorted by Node.ID.
-	sort.SliceStable(tailPeers, func(x, y int) bool {
-		return tailPeers[x].ID < tailPeers[y].ID
+	slices.SortStableFunc(tailPeers, func(a, b *tailcfg.Node) int {
+		return cmp.Compare(a.ID, b.ID)
 	})
 
 	return tailPeers, nil

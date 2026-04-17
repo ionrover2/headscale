@@ -73,24 +73,32 @@ func generateUserProfiles(
 	node types.NodeView,
 	peers views.Slice[types.NodeView],
 ) []tailcfg.UserProfile {
-	userMap := make(map[uint]*types.User)
-	ids := make([]uint, 0, len(userMap))
+	// Capacity is bounded by the requesting node plus its peers; in the common
+	// case a tailnet has only a handful of users, so the map will stay small.
+	capHint := peers.Len() + 1
+	userMap := make(map[uint]types.User, capHint)
+	ids := make([]uint, 0, capHint)
+
 	user := node.User()
-	userMap[user.ID] = &user
+	userMap[user.ID] = user
 	ids = append(ids, user.ID)
+
 	for _, peer := range peers.All() {
 		peerUser := peer.User()
-		userMap[peerUser.ID] = &peerUser
+		if _, ok := userMap[peerUser.ID]; ok {
+			continue
+		}
+		userMap[peerUser.ID] = peerUser
 		ids = append(ids, peerUser.ID)
 	}
 
+	// Sort the already-deduplicated IDs to keep the output deterministic.
 	slices.Sort(ids)
-	ids = slices.Compact(ids)
-	var profiles []tailcfg.UserProfile
+
+	profiles := make([]tailcfg.UserProfile, 0, len(ids))
 	for _, id := range ids {
-		if userMap[id] != nil {
-			profiles = append(profiles, userMap[id].TailscaleUserProfile())
-		}
+		u := userMap[id]
+		profiles = append(profiles, u.TailscaleUserProfile())
 	}
 
 	return profiles

@@ -1,11 +1,12 @@
 package mapper
 
 import (
-	"fmt"
+	"net/netip"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol/types"
-	"github.com/samber/lo"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/views"
@@ -59,8 +60,8 @@ func tailNode(
 	// and should be removed after 111 is the minimum capver.
 	var legacyDERP string
 	if node.Hostinfo().Valid() && node.Hostinfo().NetInfo().Valid() {
-		legacyDERP = fmt.Sprintf("127.3.3.40:%d", node.Hostinfo().NetInfo().PreferredDERP())
 		derp = node.Hostinfo().NetInfo().PreferredDERP()
+		legacyDERP = "127.3.3.40:" + strconv.Itoa(derp)
 	} else {
 		legacyDERP = "127.3.3.40:0" // Zero means disconnected or unknown.
 	}
@@ -68,8 +69,6 @@ func tailNode(
 	var keyExpiry time.Time
 	if node.Expiry().Valid() {
 		keyExpiry = node.Expiry().Get()
-	} else {
-		keyExpiry = time.Time{}
 	}
 
 	hostname, err := node.GetFQDN(cfg.BaseDomain)
@@ -77,21 +76,39 @@ func tailNode(
 		return nil, err
 	}
 
-	var tags []string
-	for _, tag := range node.RequestTagsSlice().All() {
-		if checker.NodeCanHaveTag(node, tag) {
+	// Build the tags slice with in-place deduplication. Tag lists are almost
+	// always small (single digits), so a linear membership check avoids the
+	// map allocation of a generic Uniq helper.
+	requestedTags := node.RequestTagsSlice()
+	forcedTags := node.ForcedTags()
+	tags := make([]string, 0, requestedTags.Len()+forcedTags.Len())
+	for _, tag := range requestedTags.All() {
+		if !checker.NodeCanHaveTag(node, tag) {
+			continue
+		}
+		if !slices.Contains(tags, tag) {
 			tags = append(tags, tag)
 		}
 	}
-	for _, tag := range node.ForcedTags().All() {
-		tags = append(tags, tag)
+	for _, tag := range forcedTags.All() {
+		if !slices.Contains(tags, tag) {
+			tags = append(tags, tag)
+		}
 	}
-	tags = lo.Uniq(tags)
 
 	routes := primaryRouteFunc(node.ID())
-	allowed := append(addrs, routes...)
-	allowed = append(allowed, node.ExitRoutes()...)
-	tsaddr.SortPrefixes(allowed)
+	exitRoutes := node.ExitRoutes()
+	// Pre-allocate with exact capacity and avoid aliasing with addrs' backing
+	// array, which Prefixes() may return with spare capacity. When everything
+	// is empty keep allowed nil to preserve the prior zero-value behaviour.
+	var allowed []netip.Prefix
+	if total := len(addrs) + len(routes) + len(exitRoutes); total > 0 {
+		allowed = make([]netip.Prefix, 0, total)
+		allowed = append(allowed, addrs...)
+		allowed = append(allowed, routes...)
+		allowed = append(allowed, exitRoutes...)
+		tsaddr.SortPrefixes(allowed)
+	}
 
 	tNode := tailcfg.Node{
 		ID:       tailcfg.NodeID(node.ID()), // this is the actual ID
